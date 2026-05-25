@@ -1,0 +1,752 @@
+pip install numpy pandas scikit-learn torch torch-geometric ucimlrepo
+# ============================================================
+# FedGNN-PINN Source Code
+# Simulation-based proof-of-concept using UCI Energy Efficiency Dataset
+# ============================================================
+
+import numpy as np
+import pandas as pd
+import copy
+import random
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.neighbors import kneighbors_graph
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, mean_squared_error, r2_score
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.optim import Adam
+
+try:
+    from torch_geometric.nn import GCNConv
+    from torch_geometric.data import Data
+except ImportError:
+    raise ImportError("Please install torch-geometric before running this code.")
+
+
+# ============================================================
+# 1. Reproducibility
+# ============================================================
+
+def set_seed(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+# ============================================================
+# 2. Load UCI Energy Efficiency Dataset
+# ============================================================
+
+def load_energy_efficiency_dataset():
+    """
+    Loads the UCI Energy Efficiency Dataset from the public URL.
+    The dataset contains 768 samples, 8 input features, and 2 targets:
+    Heating Load and Cooling Load.
+    """
+
+    url = "https://archive.ics.uci.edu/ml/machine-learning-databases/00242/ENB2012_data.xlsx"
+
+    df = pd.read_excel(url)
+
+    df.columns = [
+        "Relative_Compactness",
+        "Surface_Area",
+        "Wall_Area",
+        "Roof_Area",
+        "Overall_Height",
+        "Orientation",
+        "Glazing_Area",
+        "Glazing_Area_Distribution",
+        "Heating_Load",
+        "Cooling_Load"
+    ]
+
+    return df
+
+
+# ============================================================
+# 3. Preprocessing and Label Generation
+# ============================================================
+
+def preprocess_data(df):
+    """
+    Creates total energy load and binary labels.
+    Energy_Footprint = Heating_Load + Cooling_Load.
+    Samples below or equal to median are Low Energy.
+    Samples above median are High Energy.
+    """
+
+    df = df.dropna().copy()
+
+    df["Energy_Footprint"] = df["Heating_Load"] + df["Cooling_Load"]
+
+    threshold = df["Energy_Footprint"].median()
+
+    df["Energy_Label"] = np.where(
+        df["Energy_Footprint"] <= threshold,
+        0,   # Low Energy
+        1    # High Energy
+    )
+
+    feature_cols = [
+        "Relative_Compactness",
+        "Surface_Area",
+        "Wall_Area",
+        "Roof_Area",
+        "Overall_Height",
+        "Orientation",
+        "Glazing_Area",
+        "Glazing_Area_Distribution"
+    ]
+
+    X = df[feature_cols].values
+    y_class = df["Energy_Label"].values
+    y_energy = df["Energy_Footprint"].values
+
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+
+    return X_scaled, y_class, y_energy, feature_cols, scaler
+
+
+# ============================================================
+# 4. Graph Construction from Building-Level Features
+# ============================================================
+
+def build_knn_graph(X, k=5):
+    """
+    Since UCI dataset does not contain room-level topology,
+    graph is constructed at virtual building-sample level.
+
+    Each node = one building sample.
+    Each edge = similarity between building samples based on normalized features.
+    KNN is used to construct adjacency.
+    """
+
+    adjacency = kneighbors_graph(
+        X,
+        n_neighbors=k,
+        mode="connectivity",
+        include_self=False
+    )
+
+    coo = adjacency.tocoo()
+
+    edge_index = torch.tensor(
+        np.vstack((coo.row, coo.col)),
+        dtype=torch.long
+    )
+
+    return edge_index
+
+
+# ============================================================
+# 5. Federated Client Partitioning
+# ============================================================
+
+def create_iid_clients(X, y_class, y_energy, num_clients=5):
+    """
+    IID partition:
+    Randomly shuffles and splits samples equally among clients.
+    """
+
+    indices = np.arange(len(X))
+    np.random.shuffle(indices)
+
+    client_indices = np.array_split(indices, num_clients)
+
+    clients = []
+
+    for idx in client_indices:
+        clients.append({
+            "X": X[idx],
+            "y_class": y_class[idx],
+            "y_energy": y_energy[idx],
+            "indices": idx
+        })
+
+    return clients
+
+
+def create_non_iid_clients(X, y_class, y_energy, num_clients=5):
+    """
+    Non-IID partition:
+    Sorts samples according to total energy load and divides them among clients.
+    This gives each client a different energy profile.
+    """
+
+    sorted_indices = np.argsort(y_energy)
+    client_indices = np.array_split(sorted_indices, num_clients)
+
+    clients = []
+
+    for idx in client_indices:
+        clients.append({
+            "X": X[idx],
+            "y_class": y_class[idx],
+            "y_energy": y_energy[idx],
+            "indices": idx
+        })
+
+    return clients
+
+
+# ============================================================
+# 6. GNN-PINN Model
+# ============================================================
+
+class FedGNNPINN(nn.Module):
+    """
+    Hybrid GNN-PINN model.
+
+    GNN part:
+    Learns relational patterns among virtual building samples.
+
+    PINN part:
+    Adds envelope-based energy-balance regularization.
+    """
+
+    def __init__(self, input_dim, hidden_dim1=64, hidden_dim2=32, hidden_dim3=16, num_classes=2):
+        super(FedGNNPINN, self).__init__()
+
+        self.gcn1 = GCNConv(input_dim, hidden_dim1)
+        self.gcn2 = GCNConv(hidden_dim1, hidden_dim2)
+        self.gcn3 = GCNConv(hidden_dim2, hidden_dim3)
+
+        self.classifier = nn.Linear(hidden_dim3, num_classes)
+
+        self.energy_regressor = nn.Sequential(
+            nn.Linear(hidden_dim3, 32),
+            nn.Tanh(),
+            nn.Linear(32, 16),
+            nn.Tanh(),
+            nn.Linear(16, 1)
+        )
+
+    def forward(self, x, edge_index):
+        x = self.gcn1(x, edge_index)
+        x = F.relu(x)
+        x = F.dropout(x, p=0.15, training=self.training)
+
+        x = self.gcn2(x, edge_index)
+        x = F.relu(x)
+        x = F.dropout(x, p=0.15, training=self.training)
+
+        x = self.gcn3(x, edge_index)
+        x = F.relu(x)
+
+        class_logits = self.classifier(x)
+        energy_pred = self.energy_regressor(x).squeeze()
+
+        return class_logits, energy_pred
+
+
+# ============================================================
+# 7. Physics-Informed Loss
+# ============================================================
+
+def envelope_energy_tendency(x):
+    """
+    Simplified envelope-based energy tendency.
+
+    Available normalized variables:
+    x[:,0] = Relative Compactness
+    x[:,1] = Surface Area
+    x[:,2] = Wall Area
+    x[:,3] = Roof Area
+    x[:,4] = Overall Height
+    x[:,6] = Glazing Area
+
+    This is not a full thermal PDE.
+    It is a physically motivated regularization term.
+    """
+
+    relative_compactness = x[:, 0]
+    surface_area = x[:, 1]
+    wall_area = x[:, 2]
+    roof_area = x[:, 3]
+    height = x[:, 4]
+    glazing_area = x[:, 6]
+
+    tendency = (
+        0.25 * surface_area +
+        0.20 * wall_area +
+        0.20 * roof_area +
+        0.15 * height +
+        0.15 * glazing_area -
+        0.05 * relative_compactness
+    )
+
+    return tendency
+
+
+def compute_total_loss(class_logits, y_class, energy_pred, y_energy, x, lambda_phys=0.4):
+    """
+    Total loss = classification loss + regression loss + physics-informed loss.
+
+    L_total = L_data + lambda_phys * L_phys
+
+    L_phys penalizes deviation between predicted energy and
+    envelope-based energy tendency.
+    """
+
+    classification_loss = F.cross_entropy(class_logits, y_class)
+
+    regression_loss = F.mse_loss(energy_pred, y_energy)
+
+    physics_residual = energy_pred - envelope_energy_tendency(x)
+
+    physics_loss = torch.mean(physics_residual ** 2)
+
+    total_loss = classification_loss + regression_loss + lambda_phys * physics_loss
+
+    return total_loss, classification_loss, regression_loss, physics_loss
+
+
+# ============================================================
+# 8. Local Client Training
+# ============================================================
+
+def train_local_model(global_model, client_data, local_epochs=5, lr=0.0008, lambda_phys=0.4, k_neighbors=5):
+    """
+    Trains one local client model.
+    """
+
+    local_model = copy.deepcopy(global_model)
+
+    local_model.train()
+
+    X_client = torch.tensor(client_data["X"], dtype=torch.float32)
+    y_class_client = torch.tensor(client_data["y_class"], dtype=torch.long)
+    y_energy_client = torch.tensor(client_data["y_energy"], dtype=torch.float32)
+
+    y_energy_client = (y_energy_client - y_energy_client.mean()) / (y_energy_client.std() + 1e-8)
+
+    edge_index = build_knn_graph(client_data["X"], k=k_neighbors)
+
+    optimizer = Adam(local_model.parameters(), lr=lr)
+
+    for epoch in range(local_epochs):
+        optimizer.zero_grad()
+
+        class_logits, energy_pred = local_model(X_client, edge_index)
+
+        total_loss, cls_loss, reg_loss, phys_loss = compute_total_loss(
+            class_logits,
+            y_class_client,
+            energy_pred,
+            y_energy_client,
+            X_client,
+            lambda_phys=lambda_phys
+        )
+
+        total_loss.backward()
+        optimizer.step()
+
+    return local_model.state_dict()
+
+
+# ============================================================
+# 9. FedAvg Aggregation
+# ============================================================
+
+def fedavg_aggregate(local_state_dicts):
+    """
+    Federated Averaging:
+    Averages model parameters from all clients.
+    """
+
+    global_state_dict = copy.deepcopy(local_state_dicts[0])
+
+    for key in global_state_dict.keys():
+        for i in range(1, len(local_state_dicts)):
+            global_state_dict[key] += local_state_dicts[i][key]
+
+        global_state_dict[key] = global_state_dict[key] / len(local_state_dicts)
+
+    return global_state_dict
+
+
+# ============================================================
+# 10. Evaluation
+# ============================================================
+
+def evaluate_model(model, X_test, y_test_class, y_test_energy, k_neighbors=5):
+    model.eval()
+
+    X_tensor = torch.tensor(X_test, dtype=torch.float32)
+    y_energy_tensor = torch.tensor(y_test_energy, dtype=torch.float32)
+
+    edge_index = build_knn_graph(X_test, k=k_neighbors)
+
+    with torch.no_grad():
+        class_logits, energy_pred = model(X_tensor, edge_index)
+
+    y_pred_class = torch.argmax(class_logits, dim=1).cpu().numpy()
+
+    y_true = y_test_class
+
+    accuracy = accuracy_score(y_true, y_pred_class)
+    precision = precision_score(y_true, y_pred_class)
+    recall = recall_score(y_true, y_pred_class)
+    f1 = f1_score(y_true, y_pred_class)
+
+    y_energy_scaled = (y_energy_tensor - y_energy_tensor.mean()) / (y_energy_tensor.std() + 1e-8)
+    energy_pred_np = energy_pred.cpu().numpy()
+    y_energy_np = y_energy_scaled.cpu().numpy()
+
+    rmse = np.sqrt(mean_squared_error(y_energy_np, energy_pred_np))
+    r2 = r2_score(y_energy_np, energy_pred_np)
+
+    return {
+        "accuracy": accuracy,
+        "precision": precision,
+        "recall": recall,
+        "f1_score": f1,
+        "rmse": rmse,
+        "r2": r2
+    }
+
+
+# ============================================================
+# 11. Federated Training Loop
+# ============================================================
+
+def run_federated_training(
+    X_train,
+    y_train_class,
+    y_train_energy,
+    X_test,
+    y_test_class,
+    y_test_energy,
+    num_clients=5,
+    partition_type="non_iid",
+    communication_rounds=50,
+    local_epochs=5,
+    lambda_phys=0.4,
+    lr=0.0008
+):
+    input_dim = X_train.shape[1]
+
+    global_model = FedGNNPINN(input_dim=input_dim)
+
+    if partition_type == "iid":
+        clients = create_iid_clients(X_train, y_train_class, y_train_energy, num_clients=num_clients)
+    else:
+        clients = create_non_iid_clients(X_train, y_train_class, y_train_energy, num_clients=num_clients)
+
+    history = []
+
+    for round_num in range(communication_rounds):
+
+        local_state_dicts = []
+
+        for client in clients:
+            local_weights = train_local_model(
+                global_model,
+                client,
+                local_epochs=local_epochs,
+                lr=lr,
+                lambda_phys=lambda_phys
+            )
+            local_state_dicts.append(local_weights)
+
+        new_global_weights = fedavg_aggregate(local_state_dicts)
+
+        global_model.load_state_dict(new_global_weights)
+
+        metrics = evaluate_model(
+            global_model,
+            X_test,
+            y_test_class,
+            y_test_energy
+        )
+
+        history.append(metrics)
+
+        print(
+            f"Round {round_num + 1}/{communication_rounds} | "
+            f"Acc: {metrics['accuracy']:.4f} | "
+            f"F1: {metrics['f1_score']:.4f} | "
+            f"RMSE: {metrics['rmse']:.4f} | "
+            f"R2: {metrics['r2']:.4f}"
+        )
+
+    return global_model, history
+
+
+# ============================================================
+# 12. Main Execution
+# ============================================================
+
+def main(seed=42):
+    set_seed(seed)
+
+    df = load_energy_efficiency_dataset()
+
+    X, y_class, y_energy, feature_cols, scaler = preprocess_data(df)
+
+    X_train, X_test, y_train_class, y_test_class, y_train_energy, y_test_energy = train_test_split(
+        X,
+        y_class,
+        y_energy,
+        test_size=0.30,
+        random_state=seed,
+        stratify=y_class
+    )
+
+    final_model, history = run_federated_training(
+        X_train=X_train,
+        y_train_class=y_train_class,
+        y_train_energy=y_train_energy,
+        X_test=X_test,
+        y_test_class=y_test_class,
+        y_test_energy=y_test_energy,
+        num_clients=5,
+        partition_type="non_iid",
+        communication_rounds=50,
+        local_epochs=5,
+        lambda_phys=0.4,
+        lr=0.0008
+    )
+
+    final_metrics = history[-1]
+
+    print("\nFinal Evaluation Metrics")
+    print("------------------------")
+    for key, value in final_metrics.items():
+        print(f"{key}: {value:.4f}")
+
+
+if __name__ == "__main__":
+    main(seed=42)
+    def repeated_runs(seed_list=[1, 7, 21, 42, 100]):
+    all_results = []
+
+    for seed in seed_list:
+        print(f"\nRunning experiment with seed = {seed}")
+        set_seed(seed)
+
+        df = load_energy_efficiency_dataset()
+        X, y_class, y_energy, feature_cols, scaler = preprocess_data(df)
+
+        X_train, X_test, y_train_class, y_test_class, y_train_energy, y_test_energy = train_test_split(
+            X,
+            y_class,
+            y_energy,
+            test_size=0.30,
+            random_state=seed,
+            stratify=y_class
+        )
+
+        model, history = run_federated_training(
+            X_train=X_train,
+            y_train_class=y_train_class,
+            y_train_energy=y_train_energy,
+            X_test=X_test,
+            y_test_class=y_test_class,
+            y_test_energy=y_test_energy,
+            num_clients=5,
+            partition_type="non_iid",
+            communication_rounds=50,
+            local_epochs=5,
+            lambda_phys=0.4,
+            lr=0.0008
+        )
+
+        final_metrics = history[-1]
+        final_metrics["seed"] = seed
+        all_results.append(final_metrics)
+
+    results_df = pd.DataFrame(all_results)
+
+    print("\nRepeated Run Summary")
+    print(results_df)
+
+    mean_accuracy = results_df["accuracy"].mean()
+    std_accuracy = results_df["accuracy"].std()
+
+    print("\nMean Accuracy:", mean_accuracy)
+    print("Standard Deviation:", std_accuracy)
+
+    return results_df
+
+
+# repeated_results = repeated_runs()
+def ablation_study(seed=42):
+    """
+    This is a simplified ablation structure.
+    You can modify the model class to disable GNN, PINN, or FL components.
+    """
+
+    ablation_results = []
+
+    variants = [
+        {"name": "GNN only", "use_fl": False, "use_pinn": False},
+        {"name": "PINN only", "use_fl": False, "use_pinn": True},
+        {"name": "FedAvg only", "use_fl": True, "use_pinn": False},
+        {"name": "Full FedGNN-PINN", "use_fl": True, "use_pinn": True}
+    ]
+
+    for variant in variants:
+        print(f"\nRunning ablation variant: {variant['name']}")
+
+        set_seed(seed)
+
+        df = load_energy_efficiency_dataset()
+        X, y_class, y_energy, feature_cols, scaler = preprocess_data(df)
+
+        X_train, X_test, y_train_class, y_test_class, y_train_energy, y_test_energy = train_test_split(
+            X,
+            y_class,
+            y_energy,
+            test_size=0.30,
+            random_state=seed,
+            stratify=y_class
+        )
+
+        lambda_phys = 0.4 if variant["use_pinn"] else 0.0
+
+        if variant["use_fl"]:
+            model, history = run_federated_training(
+                X_train=X_train,
+                y_train_class=y_train_class,
+                y_train_energy=y_train_energy,
+                X_test=X_test,
+                y_test_class=y_test_class,
+                y_test_energy=y_test_energy,
+                num_clients=5,
+                partition_type="non_iid",
+                communication_rounds=50,
+                local_epochs=5,
+                lambda_phys=lambda_phys,
+                lr=0.0008
+            )
+
+            metrics = history[-1]
+
+        else:
+            model = FedGNNPINN(input_dim=X_train.shape[1])
+            client_data = {
+                "X": X_train,
+                "y_class": y_train_class,
+                "y_energy": y_train_energy
+            }
+
+            trained_weights = train_local_model(
+                model,
+                client_data,
+                local_epochs=50,
+                lr=0.0008,
+                lambda_phys=lambda_phys
+            )
+
+            model.load_state_dict(trained_weights)
+
+            metrics = evaluate_model(
+                model,
+                X_test,
+                y_test_class,
+                y_test_energy
+            )
+
+        metrics["variant"] = variant["name"]
+        ablation_results.append(metrics)
+
+    ablation_df = pd.DataFrame(ablation_results)
+
+    print("\nAblation Study Results")
+    print(ablation_df)
+
+    return ablation_df
+
+
+# ablation_results = ablation_study()
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.svm import SVC
+from sklearn.metrics import mean_squared_error
+from sklearn.multioutput import MultiOutputRegressor
+
+try:
+    from xgboost import XGBClassifier
+except ImportError:
+    XGBClassifier = None
+
+try:
+    from lightgbm import LGBMClassifier
+except ImportError:
+    LGBMClassifier = None
+
+
+def run_ml_baselines(seed=42):
+    set_seed(seed)
+
+    df = load_energy_efficiency_dataset()
+    X, y_class, y_energy, feature_cols, scaler = preprocess_data(df)
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X,
+        y_class,
+        test_size=0.30,
+        random_state=seed,
+        stratify=y_class
+    )
+
+    models = {
+        "Random Forest": RandomForestClassifier(
+            n_estimators=200,
+            random_state=seed
+        ),
+        "SVR/SVC": SVC(
+            kernel="rbf",
+            probability=True,
+            random_state=seed
+        )
+    }
+
+    if XGBClassifier is not None:
+        models["XGBoost"] = XGBClassifier(
+            n_estimators=200,
+            learning_rate=0.05,
+            max_depth=4,
+            eval_metric="logloss",
+            random_state=seed
+        )
+
+    if LGBMClassifier is not None:
+        models["LightGBM"] = LGBMClassifier(
+            n_estimators=200,
+            learning_rate=0.05,
+            random_state=seed
+        )
+
+    results = []
+
+    for name, clf in models.items():
+        clf.fit(X_train, y_train)
+
+        y_pred = clf.predict(X_test)
+
+        metrics = {
+            "Model": name,
+            "Accuracy": accuracy_score(y_test, y_pred),
+            "Precision": precision_score(y_test, y_pred),
+            "Recall": recall_score(y_test, y_pred),
+            "F1_Score": f1_score(y_test, y_pred)
+        }
+
+        results.append(metrics)
+
+    results_df = pd.DataFrame(results)
+
+    print("\nConventional ML Baseline Results")
+    print(results_df)
+
+    return results_df
+
+
+# baseline_results = run_ml_baselines()
